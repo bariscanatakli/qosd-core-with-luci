@@ -1,12 +1,8 @@
 %YAML 1.1
 ---
 default-log-dir: /var/log/suricata
-default-rule-path: /var/lib/suricata/rules
-rule-files:
-  - suricata.rules
-
 af-packet:
-  - interface: any
+  - interface: enp0s3
     threads: auto
     cluster-id: 99
     cluster-type: cluster_flow
@@ -20,10 +16,14 @@ outputs:
       filename: eve.json
       rotate-interval: 3600
       types:
-        - app-layer
-        - dns
-        - tls
+        - alert
         - flow
+        - http:
+            extended: yes
+        - dns
+        - stats
+        - tls:
+            extended: yes
 
 logging:
   default-log-level: info

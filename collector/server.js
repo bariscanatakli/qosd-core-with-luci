@@ -45,6 +45,30 @@ const APP_PROTO_PERSONA = {
   xboxlive: 'gaming'
 };
 
+const SNI_PERSONA = {
+  'youtube.com': 'streaming',
+  'googlevideo.com': 'streaming',
+  'ytimg.com': 'streaming',
+  'netflix.com': 'streaming',
+  'nflxvideo.net': 'streaming',
+  'disneyplus.com': 'streaming',
+  'hbomax.com': 'streaming',
+  'github.com': 'work',
+  'githubcopilot.com': 'work',
+  'slack.com': 'work',
+  'microsoft.com': 'work',
+  'office365.com': 'work',
+  'zoom.us': 'voip',
+  'teams.microsoft.com': 'voip',
+  'webex.com': 'voip',
+  'skype.com': 'voip',
+  'discord.com': 'voip',
+  'riotgames.com': 'gaming',
+  'playstation': 'gaming',
+  'xboxlive.com': 'gaming',
+  'steamstatic.com': 'gaming'
+};
+
 function isPrivateIP(ip) {
   if (!ip)
     return false;
@@ -153,6 +177,41 @@ function ensureHost(ip, mac) {
   return host;
 }
 
+function personaFromSuricata(record) {
+  if (!record || typeof record !== 'object')
+    return null;
+
+  const proto = (record.app_proto || '').toLowerCase();
+  if (proto && APP_PROTO_PERSONA[proto])
+    return APP_PROTO_PERSONA[proto];
+
+  const sni = record.tls && record.tls.sni ? record.tls.sni.toLowerCase() : '';
+  if (sni) {
+    for (const domain of Object.keys(SNI_PERSONA)) {
+      if (sni.includes(domain))
+        return SNI_PERSONA[domain];
+    }
+  }
+
+  const httpHost = record.http && record.http.hostname ? record.http.hostname.toLowerCase() : '';
+  if (httpHost) {
+    for (const domain of Object.keys(SNI_PERSONA)) {
+      if (httpHost.includes(domain))
+        return SNI_PERSONA[domain];
+    }
+  }
+
+  const dnsName = record.dns && record.dns.rrname ? record.dns.rrname.toLowerCase() : '';
+  if (dnsName) {
+    for (const domain of Object.keys(SNI_PERSONA)) {
+      if (dnsName.includes(domain))
+        return SNI_PERSONA[domain];
+    }
+  }
+
+  return null;
+}
+
 function updateHostSnapshot(event) {
   if (!event || typeof event !== 'object')
     return;
@@ -243,7 +302,16 @@ function maybePushOverride(host) {
   if (host.dscp)
     payload.dscp = host.dscp;
 
-  const child = spawn(UBUS_BIN, ['call', 'qosd', 'apply', JSON.stringify(payload)], { stdio: 'ignore' });
+  let child;
+  if (UBUS_BIN === 'ssh') {
+    // JSON içindeki tek tırnakları uzak shell için kaç
+    const json = JSON.stringify(payload).replace(/'/g, `'\"'\"'`);
+    const remoteCmd = `ubus call qosd apply '${json}'`;
+    const args = [...UBUS_SSH_OPTS, UBUS_SSH_TARGET, remoteCmd];
+    child = spawn('ssh', args, { stdio: 'ignore' });
+  } else {
+    child = spawn(UBUS_BIN, ['call', 'qosd', 'apply', JSON.stringify(payload)], { stdio: 'ignore' });
+  }
   child.on('error', err => {
     console.error('[collector] ubus apply error:', err.message);
   });
@@ -371,18 +439,18 @@ http
   });
 const PUSH_OVERRIDES = process.env.QOSD_PUSH_OVERRIDES === '1';
 const UBUS_BIN = process.env.QOSD_UBUS_BIN || 'ubus';
+const UBUS_SSH_TARGET = process.env.QOSD_UBUS_HOST || 'root@192.168.10.1';
+const UBUS_SSH_OPTS = (process.env.QOSD_UBUS_SSH_OPTS
+  ? process.env.QOSD_UBUS_SSH_OPTS.split(',').filter(Boolean)
+  : ['-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null']);
 const SURICATA_EVE_PATH = process.env.SURICATA_EVE_PATH || '';
 const SURICATA_ENABLED = SURICATA_EVE_PATH.length > 0;
 
 function processSuricataRecord(record) {
-  if (!record || record.event_type !== 'app-layer')
+  if (!record)
     return;
 
-  const proto = (record.app_proto || '').toLowerCase();
-  if (!proto)
-    return;
-
-  const persona = APP_PROTO_PERSONA[proto];
+  const persona = personaFromSuricata(record);
   if (!persona)
     return;
 
@@ -398,6 +466,16 @@ function processSuricataRecord(record) {
   host.persona = persona;
   host.source = 'suricata';
   host.confidence = Math.max(host.confidence, 90);
+  if (record.tls) {
+    if (record.tls.sni)
+      host.sni = record.tls.sni;
+    if (record.tls.alpn)
+      host.alpn = record.tls.alpn;
+    if (record.tls.ja3)
+      host.ja3 = record.tls.ja3;
+    else if (record.tls.ja4)
+      host.ja3 = record.tls.ja4;
+  }
   host.last_seen = Math.floor(Date.now() / 1000);
   maybePushOverride(host);
 }

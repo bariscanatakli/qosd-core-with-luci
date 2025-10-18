@@ -85,10 +85,15 @@ services:
     environment:
       - PORT=4000
       - SURICATA_EVE_PATH=/opt/suricata/logs/eve.json
+      - QOSD_PUSH_OVERRIDES=1
+      - QOSD_UBUS_BIN=ssh
+      - QOSD_UBUS_HOST=root@192.168.10.1
+      - QOSD_UBUS_SSH_OPTS=-i,/app/keys/id_ed25519,-o,StrictHostKeyChecking=no,-o,UserKnownHostsFile=/dev/null
     volumes:
       - ./collector:/app:ro
       - ./suricata/logs:/opt/suricata/logs:ro
-    command: ["node", "server.js"]
+      - ./collector/keys:/app/keys:ro
+    command: ["sh","-c","apk add --no-cache openssh-client >/dev/null 2>&1 && node server.js"]
     ports:
       - "4000:4000"
     mem_limit: 128m
@@ -136,7 +141,7 @@ services:
     volumes:
       - ./suricata/config/suricata.yaml:/etc/suricata/suricata.yaml:ro
       - ./suricata/logs:/var/log/suricata
-    command: ["-c", "/etc/suricata/suricata.yaml", "-i", "any"]
+    command: ["-c", "/etc/suricata/suricata.yaml", "-i", "enp0s3"]
 
 volumes:
   opensearch-data:
