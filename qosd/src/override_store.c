@@ -1,4 +1,5 @@
 #include "override_store.h"
+#include "util.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -11,6 +12,7 @@
 #define DEFAULT_ALPHA 0.6
 
 static struct persona_override overrides[MAX_OVERRIDES];
+static double default_alpha = DEFAULT_ALPHA;
 
 static struct persona_override *find_slot(const char *ip, int create)
 {
@@ -26,8 +28,8 @@ static struct persona_override *find_slot(const char *ip, int create)
     }
     if (create && free_idx >= 0) {
         memset(&overrides[free_idx], 0, sizeof(overrides[free_idx]));
-        strncpy(overrides[free_idx].ip, ip, sizeof(overrides[free_idx].ip) - 1);
-        overrides[free_idx].alpha = DEFAULT_ALPHA;
+        safe_copy(overrides[free_idx].ip, ip, sizeof(overrides[free_idx].ip));
+        overrides[free_idx].alpha = default_alpha;
         overrides[free_idx].updates = 0;
         return &overrides[free_idx];
     }
@@ -43,17 +45,13 @@ int override_store_apply(const char *ip, const struct persona_result *res,
 
     if (res) {
         if (res->persona[0])
-            strncpy(ov->persona, res->persona, sizeof(ov->persona) - 1);
-        ov->persona[sizeof(ov->persona) - 1] = '\0';
+            safe_copy(ov->persona, res->persona, sizeof(ov->persona));
         if (res->priority[0])
-            strncpy(ov->priority, res->priority, sizeof(ov->priority) - 1);
-        ov->priority[sizeof(ov->priority) - 1] = '\0';
+            safe_copy(ov->priority, res->priority, sizeof(ov->priority));
         if (res->policy_action[0])
-            strncpy(ov->policy_action, res->policy_action, sizeof(ov->policy_action) - 1);
-        ov->policy_action[sizeof(ov->policy_action) - 1] = '\0';
+            safe_copy(ov->policy_action, res->policy_action, sizeof(ov->policy_action));
         if (res->dscp[0])
-            strncpy(ov->dscp, res->dscp, sizeof(ov->dscp) - 1);
-        ov->dscp[sizeof(ov->dscp) - 1] = '\0';
+            safe_copy(ov->dscp, res->dscp, sizeof(ov->dscp));
     }
 
     if (alpha > 0.0 && alpha < 1.0)
@@ -77,4 +75,13 @@ const struct persona_override *override_store_lookup(const char *ip)
 void override_store_reset(void)
 {
     memset(overrides, 0, sizeof(overrides));
+    default_alpha = DEFAULT_ALPHA;
+}
+
+void override_store_set_default_alpha(double alpha)
+{
+    if (alpha > 0.0 && alpha < 1.0)
+        default_alpha = alpha;
+    else
+        default_alpha = DEFAULT_ALPHA;
 }

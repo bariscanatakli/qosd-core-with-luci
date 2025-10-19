@@ -2,6 +2,7 @@
 #include "config.h"
 #include "dpi_signatures.h"
 #include "override_store.h"
+#include "util.h"
 
 #include <ctype.h>
 #include <stdint.h>
@@ -22,15 +23,10 @@ static void apply_profile(struct persona_result *res, const struct persona_profi
     if (!res || !profile)
         return;
 
-    strncpy(res->persona, profile->persona, sizeof(res->persona) - 1);
-    strncpy(res->priority, profile->priority, sizeof(res->priority) - 1);
-    strncpy(res->policy_action, profile->policy_action, sizeof(res->policy_action) - 1);
-    strncpy(res->dscp, profile->dscp, sizeof(res->dscp) - 1);
-
-    res->persona[sizeof(res->persona) - 1] = '\0';
-    res->priority[sizeof(res->priority) - 1] = '\0';
-    res->policy_action[sizeof(res->policy_action) - 1] = '\0';
-    res->dscp[sizeof(res->dscp) - 1] = '\0';
+    safe_copy(res->persona, profile->persona, sizeof(res->persona));
+    safe_copy(res->priority, profile->priority, sizeof(res->priority));
+    safe_copy(res->policy_action, profile->policy_action, sizeof(res->policy_action));
+    safe_copy(res->dscp, profile->dscp, sizeof(res->dscp));
     res->confidence = profile->confidence;
 }
 
@@ -47,23 +43,32 @@ static void apply_config_override(struct persona_result *res)
         return;
 
     const struct qosd_persona_policy *policy = qosd_config_find_persona(g_config, res->persona);
-    if (!policy)
-        return;
 
-    if (policy->priority[0]) {
-        strncpy(res->priority, policy->priority, sizeof(res->priority) - 1);
-        res->priority[sizeof(res->priority) - 1] = '\0';
+    if (policy) {
+        if (policy->priority[0])
+            safe_copy(res->priority, policy->priority, sizeof(res->priority));
+        if (policy->policy_action[0])
+            safe_copy(res->policy_action, policy->policy_action, sizeof(res->policy_action));
+        if (policy->dscp[0])
+            safe_copy(res->dscp, policy->dscp, sizeof(res->dscp));
     }
-    if (policy->policy_action[0]) {
-        strncpy(res->policy_action, policy->policy_action, sizeof(res->policy_action) - 1);
-        res->policy_action[sizeof(res->policy_action) - 1] = '\0';
+
+    uint8_t min_conf = g_config->main.default_min_confidence;
+    if (policy && policy->min_confidence > min_conf)
+        min_conf = policy->min_confidence;
+
+    if (res->confidence < min_conf)
+        res->confidence = min_conf;
+
+    if (g_config->main.alpha > 0.0 && g_config->main.alpha < 1.0) {
+        double alpha = g_config->main.alpha;
+        double blended = alpha * (double)res->confidence + (1.0 - alpha) * (double)min_conf;
+        if (blended > 100.0)
+            blended = 100.0;
+        if (blended < min_conf)
+            blended = min_conf;
+        res->confidence = (uint8_t)(blended + 0.5);
     }
-    if (policy->dscp[0]) {
-        strncpy(res->dscp, policy->dscp, sizeof(res->dscp) - 1);
-        res->dscp[sizeof(res->dscp) - 1] = '\0';
-    }
-    if (res->confidence < policy->min_confidence)
-        res->confidence = policy->min_confidence;
 }
 
 static int strcasestr_match(const char *haystack, const char *needle)

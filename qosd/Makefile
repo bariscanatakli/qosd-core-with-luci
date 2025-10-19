@@ -35,6 +35,8 @@ define Build/Compile
 		$(PKG_BUILD_DIR)/src/override_store.c \
 		$(PKG_BUILD_DIR)/src/qosd.c \
 		$(PKG_BUILD_DIR)/src/qosd_live.c \
+		$(PKG_BUILD_DIR)/src/telemetry.c \
+		$(PKG_BUILD_DIR)/src/policy_engine.c \
 		$(PKG_BUILD_DIR)/src/classifier.c \
 		-lubus -lubox -ljson-c -luci
 endef
@@ -53,6 +55,9 @@ define Package/qosd/install
 
 	$(INSTALL_DIR) $(1)/etc/config
 	$(INSTALL_CONF) ./files/qosd.config $(1)/etc/config/qosd
+
+	$(INSTALL_DIR) $(1)/etc/qosd
+	$(INSTALL_DATA) ./files/etc/qosd/signatures.json $(1)/etc/qosd/signatures.json
 
 	$(INSTALL_DIR) $(1)/usr/share/rpcd/acl.d
 	$(INSTALL_DATA) ./files/qosd.acl.json $(1)/usr/share/rpcd/acl.d/qosd.json

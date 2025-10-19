@@ -13,7 +13,19 @@ struct qosd_persona_policy {
     uint8_t min_confidence;
 };
 
+struct qosd_main_settings {
+    int enabled;
+    char iface[32];
+    uint32_t sample_interval_ms;
+    uint8_t default_min_confidence;
+    double alpha;
+    int syslog_remote;
+    char syslog_host[64];
+    uint16_t syslog_port;
+};
+
 struct qosd_config {
+    struct qosd_main_settings main;
     struct qosd_persona_policy personas[QOSD_MAX_PERSONAS];
     size_t persona_count;
     uint32_t watchdog_backoff_ms;

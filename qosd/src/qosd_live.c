@@ -9,6 +9,8 @@
 #include <ctype.h>
 #include <errno.h>
 
+#include <json-c/json.h>
+
 #include <libubus.h>
 #include <libubox/blobmsg.h>
 #include <syslog.h>
@@ -16,7 +18,10 @@
 #include <arpa/inet.h>
 
 #include "classifier.h"
+#include "config.h"
 #include "override_store.h"
+#include "telemetry.h"
+#include "util.h"
 
 #define MAX_HOSTS 1024
 #define LEASES_FILE "/tmp/dhcp.leases"
@@ -55,6 +60,248 @@ struct host_stat {
 
 static struct host_stat g_hosts[MAX_HOSTS];
 static time_t g_prev_tick = 0;
+static const struct qosd_config *g_live_cfg;
+
+void qosd_live_set_config(const struct qosd_config *cfg)
+{
+    g_live_cfg = cfg;
+}
+
+static inline char *next_token(char **p)
+{
+    if (!p || !*p)
+        return NULL;
+
+    char *s = *p;
+    while (*s == ' ' || *s == '\t')
+        s++;
+    if (*s == '\0') {
+        *p = s;
+        return s;
+    }
+
+    char *start = s;
+    while (*s && *s != ' ' && *s != '\t' && *s != '\n' && *s != '\r')
+        s++;
+    if (*s) {
+        *s = '\0';
+        s++;
+    }
+    *p = s;
+    return start;
+}
+
+static void trim_delims(char *s)
+{
+    if (!s)
+        return;
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == ',' || s[len - 1] == ';')) {
+        s[len - 1] = '\0';
+        len--;
+    }
+}
+
+struct flow_record {
+    char proto[16];
+    char src[64];
+    char dst[64];
+    uint16_t sport;
+    uint16_t dport;
+    uint64_t orig_bytes;
+    uint64_t reply_bytes;
+    char sni[128];
+    char alpn[64];
+    char ja3[64];
+};
+
+static void flow_record_reset(struct flow_record *rec)
+{
+    if (rec)
+        memset(rec, 0, sizeof(*rec));
+}
+
+static uint64_t monotonic_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return (uint64_t)time(NULL) * 1000ULL;
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+static void update_host_with_flow(struct host_stat *h, const struct flow_record *rec,
+                                  const char *lan_ip, const char *peer_ip,
+                                  bool is_tx, uint64_t direction_bytes)
+{
+    if (!h || !rec || !lan_ip)
+        return;
+
+    if (is_tx)
+        h->cur_tx_bytes += direction_bytes;
+    else
+        h->cur_rx_bytes += direction_bytes;
+
+    h->last_seen = time(NULL);
+
+    if (rec->sni[0])
+        safe_copy(h->sni, rec->sni, sizeof(h->sni));
+    if (rec->alpn[0])
+        safe_copy(h->alpn, rec->alpn, sizeof(h->alpn));
+    if (rec->ja3[0])
+        safe_copy(h->ja3, rec->ja3, sizeof(h->ja3));
+
+    struct persona_request req = {
+        .proto = rec->proto[0] ? rec->proto : NULL,
+        .src_port = rec->sport,
+        .dst_port = rec->dport,
+        .src_ip = lan_ip,
+        .dst_ip = peer_ip,
+        .hostname = h->hostname[0] ? h->hostname : NULL,
+        .sni = h->sni[0] ? h->sni : (rec->sni[0] ? rec->sni : NULL),
+        .alpn = h->alpn[0] ? h->alpn : (rec->alpn[0] ? rec->alpn : NULL),
+        .ja3 = h->ja3[0] ? h->ja3 : (rec->ja3[0] ? rec->ja3 : NULL),
+        .bytes_total = rec->orig_bytes + rec->reply_bytes,
+    };
+
+    struct persona_result res = {0};
+    classify_persona(&req, &res);
+
+    const struct persona_override *ov = override_store_lookup(lan_ip);
+    if (ov && ov->persona[0] && ov->confidence >= res.confidence) {
+        safe_copy(res.persona, ov->persona, sizeof(res.persona));
+        safe_copy(res.priority, ov->priority, sizeof(res.priority));
+        safe_copy(res.policy_action, ov->policy_action, sizeof(res.policy_action));
+        safe_copy(res.dscp, ov->dscp, sizeof(res.dscp));
+        res.confidence = (uint8_t)(ov->confidence > 100.0 ? 100 : (ov->confidence < 0 ? 0 : ov->confidence));
+    }
+
+    if (res.confidence >= h->confidence) {
+        safe_copy(h->persona, res.persona, sizeof(h->persona));
+        safe_copy(h->priority, res.priority, sizeof(h->priority));
+        safe_copy(h->policy_action, res.policy_action, sizeof(h->policy_action));
+        safe_copy(h->dscp, res.dscp, sizeof(h->dscp));
+        h->confidence = res.confidence;
+    }
+}
+
+static bool parse_nf_text_line(char *line, struct flow_record *rec)
+{
+    if (!line || !rec)
+        return false;
+
+    flow_record_reset(rec);
+    char *cursor = line;
+    bool seen_orig_bytes = false;
+
+    while (cursor && *cursor) {
+        char *token = next_token(&cursor);
+        if (!token || !*token)
+            break;
+
+        if (token[0] == '[')
+            continue;
+
+        if (!rec->proto[0] && strchr(token, '=') == NULL) {
+            if (!strcasecmp(token, "tcp") || !strcasecmp(token, "udp") || !strcasecmp(token, "icmp") ||
+                !strcasecmp(token, "gre") || !strcasecmp(token, "sctp"))
+                safe_copy(rec->proto, token, sizeof(rec->proto));
+            continue;
+        }
+
+        if (strncmp(token, "src=", 4) == 0 && !rec->src[0]) {
+            safe_copy(rec->src, token + 4, sizeof(rec->src));
+            trim_delims(rec->src);
+            continue;
+        }
+        if (strncmp(token, "dst=", 4) == 0 && !rec->dst[0]) {
+            safe_copy(rec->dst, token + 4, sizeof(rec->dst));
+            trim_delims(rec->dst);
+            continue;
+        }
+        if (strncmp(token, "sport=", 6) == 0 && rec->sport == 0) {
+            rec->sport = (uint16_t)strtoul(token + 6, NULL, 10);
+            continue;
+        }
+        if (strncmp(token, "dport=", 6) == 0 && rec->dport == 0) {
+            rec->dport = (uint16_t)strtoul(token + 6, NULL, 10);
+            continue;
+        }
+        if (strncmp(token, "bytes=", 6) == 0) {
+            uint64_t val = strtoull(token + 6, NULL, 10);
+            if (!seen_orig_bytes) {
+                rec->orig_bytes = val;
+                seen_orig_bytes = true;
+            } else if (rec->reply_bytes == 0) {
+                rec->reply_bytes = val;
+            }
+            continue;
+        }
+        if (strncmp(token, "sni=", 4) == 0 && !rec->sni[0]) {
+            safe_copy(rec->sni, token + 4, sizeof(rec->sni));
+            trim_delims(rec->sni);
+            continue;
+        }
+        if (strncmp(token, "alpn=", 5) == 0 && !rec->alpn[0]) {
+            safe_copy(rec->alpn, token + 5, sizeof(rec->alpn));
+            trim_delims(rec->alpn);
+            continue;
+        }
+        if (strncmp(token, "ja3=", 4) == 0 && !rec->ja3[0]) {
+            safe_copy(rec->ja3, token + 4, sizeof(rec->ja3));
+            trim_delims(rec->ja3);
+            continue;
+        }
+    }
+
+    return rec->src[0] && rec->dst[0];
+}
+
+static bool parse_nf_json_line(const char *line, struct flow_record *rec)
+{
+    if (!line || !rec)
+        return false;
+
+    flow_record_reset(rec);
+    struct json_object *root = json_tokener_parse(line);
+    if (!root)
+        return false;
+
+    struct json_object *val;
+
+    if (json_object_object_get_ex(root, "proto", &val) && json_object_is_type(val, json_type_string))
+        safe_copy(rec->proto, json_object_get_string(val), sizeof(rec->proto));
+    if (json_object_object_get_ex(root, "src", &val) && json_object_is_type(val, json_type_string)) {
+        safe_copy(rec->src, json_object_get_string(val), sizeof(rec->src));
+        trim_delims(rec->src);
+    }
+    if (json_object_object_get_ex(root, "dst", &val) && json_object_is_type(val, json_type_string)) {
+        safe_copy(rec->dst, json_object_get_string(val), sizeof(rec->dst));
+        trim_delims(rec->dst);
+    }
+    if (json_object_object_get_ex(root, "sport", &val))
+        rec->sport = (uint16_t)json_object_get_int(val);
+    if (json_object_object_get_ex(root, "dport", &val))
+        rec->dport = (uint16_t)json_object_get_int(val);
+    if (json_object_object_get_ex(root, "orig_bytes", &val))
+        rec->orig_bytes = (uint64_t)json_object_get_int64(val);
+    if (json_object_object_get_ex(root, "reply_bytes", &val))
+        rec->reply_bytes = (uint64_t)json_object_get_int64(val);
+    if (json_object_object_get_ex(root, "sni", &val) && json_object_is_type(val, json_type_string)) {
+        safe_copy(rec->sni, json_object_get_string(val), sizeof(rec->sni));
+        trim_delims(rec->sni);
+    }
+    if (json_object_object_get_ex(root, "alpn", &val) && json_object_is_type(val, json_type_string)) {
+        safe_copy(rec->alpn, json_object_get_string(val), sizeof(rec->alpn));
+        trim_delims(rec->alpn);
+    }
+    if (json_object_object_get_ex(root, "ja3", &val) && json_object_is_type(val, json_type_string)) {
+        safe_copy(rec->ja3, json_object_get_string(val), sizeof(rec->ja3));
+        trim_delims(rec->ja3);
+    }
+
+    json_object_put(root);
+    return rec->src[0] && rec->dst[0];
+}
 
 static void iso8601_from_time(time_t ts, char *buf, size_t len)
 {
@@ -71,9 +318,11 @@ static const char *router_id(void)
     static char cached[64] = {0};
     static int initialized = 0;
     if (!initialized) {
-        if (gethostname(cached, sizeof(cached)) != 0 || cached[0] == '\0')
-            strncpy(cached, "openwrt", sizeof(cached) - 1);
+        if (gethostname(cached, sizeof(cached)) != 0)
+            cached[0] = '\0';
         cached[sizeof(cached) - 1] = '\0';
+        if (cached[0] == '\0')
+            safe_copy(cached, "openwrt", sizeof(cached));
         initialized = 1;
     }
     return cached;
@@ -156,7 +405,7 @@ static inline int find_host_idx(const char *ip, bool create)
     }
     if (create && free_idx >= 0) {
         memset(&g_hosts[free_idx], 0, sizeof(g_hosts[free_idx]));
-        strncpy(g_hosts[free_idx].ip, ip, sizeof(g_hosts[free_idx].ip) - 1);
+        safe_copy(g_hosts[free_idx].ip, ip, sizeof(g_hosts[free_idx].ip));
         g_hosts[free_idx].used = true;
         return free_idx;
     }
@@ -176,8 +425,8 @@ static void load_leases(void)
             int idx = find_host_idx(ip, true);
             if (idx >= 0) {
                 if (strcmp(host, "*") != 0)
-                    strncpy(g_hosts[idx].hostname, host, sizeof(g_hosts[idx].hostname) - 1);
-                strncpy(g_hosts[idx].mac, mac, sizeof(g_hosts[idx].mac) - 1);
+                    safe_copy(g_hosts[idx].hostname, host, sizeof(g_hosts[idx].hostname));
+                safe_copy(g_hosts[idx].mac, mac, sizeof(g_hosts[idx].mac));
             }
         }
     }
@@ -197,7 +446,7 @@ static void load_arp(void)
         if (sscanf(line, "%63s %63s %63s %63s %63s %63s", ip, junk1, junk2, hwaddr, junk3, junk4) == 6) {
             int idx = find_host_idx(ip, true);
             if (idx >= 0 && g_hosts[idx].mac[0] == '\0')
-                strncpy(g_hosts[idx].mac, hwaddr, sizeof(g_hosts[idx].mac) - 1);
+                safe_copy(g_hosts[idx].mac, hwaddr, sizeof(g_hosts[idx].mac));
         }
     }
     fclose(f);
@@ -229,182 +478,42 @@ static void sample_nfconntrack(void)
 
     char line[2048];
     while (fgets(line, sizeof(line), f)) {
-        char *p = line;
-        char src[64] = {0}, dst[64] = {0};
-        char proto[16] = {0};
-        char sni[128] = {0};
-        char alpn[64] = {0};
-        char ja3[64] = {0};
-        uint64_t orig_bytes = 0, reply_bytes = 0;
-        uint16_t sport = 0, dport = 0;
+        struct flow_record rec;
+        char *trim = line;
+        while (*trim && isspace((unsigned char)*trim))
+            trim++;
 
-        sscanf(line, "%*s %*s %15s", proto);
-
-        char *s1 = strstr(p, "src=");
-        char *d1 = strstr(p, "dst=");
-        if (!s1 || !d1)
+        bool ok;
+        if (*trim == '{')
+            ok = parse_nf_json_line(trim, &rec);
+        else
+            ok = parse_nf_text_line(trim, &rec);
+        if (!ok)
             continue;
 
-        sscanf(s1, "src=%63s", src);
-        sscanf(d1, "dst=%63s", dst);
+        if (!rec.proto[0])
+            safe_copy(rec.proto, "unknown", sizeof(rec.proto));
+        for (char *c = rec.proto; *c; ++c)
+            *c = (char)tolower((unsigned char)*c);
 
-        char *sp = strstr(p, "sport=");
-        if (sp)
-            sport = (uint16_t)strtoul(sp + 6, NULL, 10);
+        if (rec.src[0])
+            trim_delims(rec.src);
+        if (rec.dst[0])
+            trim_delims(rec.dst);
 
-        char *dp = strstr(p, "dport=");
-        if (dp)
-            dport = (uint16_t)strtoul(dp + 6, NULL, 10);
-
-        char *b1 = strstr(p, " bytes=");
-        if (b1) {
-            b1 += 7;
-            orig_bytes = strtoull(b1, NULL, 10);
-            char *b2 = strstr(b1, " bytes=");
-            if (b2) {
-                b2 += 7;
-                reply_bytes = strtoull(b2, NULL, 10);
+        if (rec.src[0] && is_lan_ip(rec.src)) {
+            int idx = find_host_idx(rec.src, true);
+            if (idx >= 0) {
+                struct host_stat *h = &g_hosts[idx];
+                update_host_with_flow(h, &rec, rec.src, rec.dst[0] ? rec.dst : NULL, true, rec.orig_bytes);
             }
         }
 
-        char *sni_ptr = strstr(p, "sni=");
-        if (sni_ptr) {
-            sni_ptr += 4;
-            sscanf(sni_ptr, "%127[^ ]", sni);
-            size_t len = strlen(sni);
-            if (len && (sni[len - 1] == ',' || sni[len - 1] == ';'))
-                sni[len - 1] = '\0';
-        }
-
-        char *alpn_ptr = strstr(p, "alpn=");
-        if (alpn_ptr) {
-            alpn_ptr += 5;
-            sscanf(alpn_ptr, "%63[^ ]", alpn);
-            size_t len = strlen(alpn);
-            if (len && (alpn[len - 1] == ',' || alpn[len - 1] == ';'))
-                alpn[len - 1] = '\0';
-        }
-
-        char *ja3_ptr = strstr(p, "ja3=");
-        if (ja3_ptr) {
-            ja3_ptr += 4;
-            sscanf(ja3_ptr, "%63[^ ]", ja3);
-            size_t len = strlen(ja3);
-            if (len && (ja3[len - 1] == ',' || ja3[len - 1] == ';'))
-                ja3[len - 1] = '\0';
-        }
-
-        if (src[0]) {
-            if (!is_lan_ip(src))
-                goto update_dst;
-            int is = find_host_idx(src, true);
-            if (is >= 0) {
-                struct host_stat *h = &g_hosts[is];
-                h->cur_tx_bytes += orig_bytes;
-                h->last_seen = time(NULL);
-                if (sni[0]) {
-                    strncpy(h->sni, sni, sizeof(h->sni) - 1);
-                    h->sni[sizeof(h->sni) - 1] = '\0';
-                }
-                if (alpn[0]) {
-                    strncpy(h->alpn, alpn, sizeof(h->alpn) - 1);
-                    h->alpn[sizeof(h->alpn) - 1] = '\0';
-                }
-                if (ja3[0]) {
-                    strncpy(h->ja3, ja3, sizeof(h->ja3) - 1);
-                    h->ja3[sizeof(h->ja3) - 1] = '\0';
-                }
-
-                struct persona_request req = {
-                    .proto = proto,
-                    .src_port = sport,
-                    .dst_port = dport,
-                    .src_ip = src,
-                    .dst_ip = dst,
-                    .hostname = h->hostname[0] ? h->hostname : NULL,
-                    .sni = h->sni[0] ? h->sni : (sni[0] ? sni : NULL),
-                    .alpn = h->alpn[0] ? h->alpn : (alpn[0] ? alpn : NULL),
-                    .ja3 = h->ja3[0] ? h->ja3 : (ja3[0] ? ja3 : NULL),
-                    .bytes_total = orig_bytes + reply_bytes,
-                };
-                struct persona_result res = {0};
-                classify_persona(&req, &res);
-                const struct persona_override *ov = override_store_lookup(src);
-                if (ov && ov->persona[0] && ov->confidence >= res.confidence) {
-                    strncpy(res.persona, ov->persona, sizeof(res.persona) - 1);
-                    strncpy(res.priority, ov->priority, sizeof(res.priority) - 1);
-                    strncpy(res.policy_action, ov->policy_action, sizeof(res.policy_action) - 1);
-                    strncpy(res.dscp, ov->dscp, sizeof(res.dscp) - 1);
-                    res.confidence = (uint8_t)(ov->confidence > 100.0 ? 100 : (ov->confidence < 0 ? 0 : ov->confidence));
-                }
-                if (res.confidence >= h->confidence) {
-                    strncpy(h->persona, res.persona, sizeof(h->persona) - 1);
-                    strncpy(h->priority, res.priority, sizeof(h->priority) - 1);
-                    strncpy(h->policy_action, res.policy_action, sizeof(h->policy_action) - 1);
-                    strncpy(h->dscp, res.dscp, sizeof(h->dscp) - 1);
-                    h->persona[sizeof(h->persona) - 1] = '\0';
-                    h->priority[sizeof(h->priority) - 1] = '\0';
-                    h->policy_action[sizeof(h->policy_action) - 1] = '\0';
-                    h->dscp[sizeof(h->dscp) - 1] = '\0';
-                    h->confidence = res.confidence;
-                }
-            }
-        }
-update_dst:
-        if (dst[0]) {
-            if (!is_lan_ip(dst))
-                continue;
-            int id = find_host_idx(dst, true);
+        if (rec.dst[0] && is_lan_ip(rec.dst)) {
+            int id = find_host_idx(rec.dst, true);
             if (id >= 0) {
                 struct host_stat *h = &g_hosts[id];
-                h->cur_rx_bytes += reply_bytes;
-                h->last_seen = time(NULL);
-                if (sni[0]) {
-                    strncpy(h->sni, sni, sizeof(h->sni) - 1);
-                    h->sni[sizeof(h->sni) - 1] = '\0';
-                }
-                if (alpn[0]) {
-                    strncpy(h->alpn, alpn, sizeof(h->alpn) - 1);
-                    h->alpn[sizeof(h->alpn) - 1] = '\0';
-                }
-                if (ja3[0]) {
-                    strncpy(h->ja3, ja3, sizeof(h->ja3) - 1);
-                    h->ja3[sizeof(h->ja3) - 1] = '\0';
-                }
-
-                struct persona_request req = {
-                    .proto = proto,
-                    .src_port = sport,
-                    .dst_port = dport,
-                    .src_ip = src,
-                    .dst_ip = dst,
-                    .hostname = h->hostname[0] ? h->hostname : NULL,
-                    .sni = h->sni[0] ? h->sni : (sni[0] ? sni : NULL),
-                    .alpn = h->alpn[0] ? h->alpn : (alpn[0] ? alpn : NULL),
-                    .ja3 = h->ja3[0] ? h->ja3 : (ja3[0] ? ja3 : NULL),
-                    .bytes_total = orig_bytes + reply_bytes,
-                };
-                struct persona_result res = {0};
-                classify_persona(&req, &res);
-                const struct persona_override *ov = override_store_lookup(dst);
-                if (ov && ov->persona[0] && ov->confidence >= res.confidence) {
-                    strncpy(res.persona, ov->persona, sizeof(res.persona) - 1);
-                    strncpy(res.priority, ov->priority, sizeof(res.priority) - 1);
-                    strncpy(res.policy_action, ov->policy_action, sizeof(res.policy_action) - 1);
-                    strncpy(res.dscp, ov->dscp, sizeof(res.dscp) - 1);
-                    res.confidence = (uint8_t)(ov->confidence > 100.0 ? 100 : (ov->confidence < 0 ? 0 : ov->confidence));
-                }
-                if (res.confidence >= h->confidence) {
-                    strncpy(h->persona, res.persona, sizeof(h->persona) - 1);
-                    strncpy(h->priority, res.priority, sizeof(h->priority) - 1);
-                    strncpy(h->policy_action, res.policy_action, sizeof(h->policy_action) - 1);
-                    strncpy(h->dscp, res.dscp, sizeof(h->dscp) - 1);
-                    h->persona[sizeof(h->persona) - 1] = '\0';
-                    h->priority[sizeof(h->priority) - 1] = '\0';
-                    h->policy_action[sizeof(h->policy_action) - 1] = '\0';
-                    h->dscp[sizeof(h->dscp) - 1] = '\0';
-                    h->confidence = res.confidence;
-                }
+                update_host_with_flow(h, &rec, rec.dst, rec.src[0] ? rec.src : NULL, false, rec.reply_bytes);
             }
         }
     }
@@ -424,8 +533,16 @@ static void compute_bps_and_sort(unsigned limit, struct host_stat **out_list, un
 {
     time_t now = time(NULL);
     double dt = difftime(now, g_prev_tick);
-    if (dt <= 0.0)
-        dt = 1.0;
+    double min_dt = 1.0;
+    if (g_live_cfg && g_live_cfg->main.sample_interval_ms > 0) {
+        min_dt = (double)g_live_cfg->main.sample_interval_ms / 1000.0;
+        if (min_dt <= 0.0)
+            min_dt = 0.5;
+    }
+    if (g_prev_tick == 0)
+        dt = min_dt;
+    if (dt < min_dt)
+        dt = min_dt;
 
     unsigned n = 0;
     for (int i = 0; i < (int)ARRAY_SIZE(g_hosts); i++) {
@@ -460,6 +577,16 @@ static void compute_bps_and_sort(unsigned limit, struct host_stat **out_list, un
 
 static void refresh_snapshot(void)
 {
+    static uint64_t last_refresh_ms = 0;
+    uint32_t interval = 500;
+    if (g_live_cfg && g_live_cfg->main.sample_interval_ms > 0)
+        interval = g_live_cfg->main.sample_interval_ms;
+
+    uint64_t now_ms = monotonic_ms();
+    if (last_refresh_ms && interval > 0 && (now_ms - last_refresh_ms) < interval)
+        return;
+    last_refresh_ms = now_ms;
+
     reset_current_counters();
     load_leases();
     load_arp();
@@ -518,16 +645,25 @@ static void log_live_snapshot(const struct host_stat *h)
 
     char payload[1024];
     snprintf(payload, sizeof(payload),
-             "{\"event\":\"qosd_live\",\"timestamp\":\"%s\",\"hostname\":\"%s\","
-             "\"ip\":\"%s\",\"mac\":\"%s\",\"persona\":\"%s\",\"priority\":\"%s\","
-             "\"policy_action\":\"%s\",\"dscp\":\"%s\",\"confidence\":%u,"
-             "\"rx_bps\":%" PRIu64 ",\"tx_bps\":%" PRIu64 ",\"last_seen\":\"%s\","
+             "{\"event\":\"qosd_live\",\"timestamp\":\"%s\",\"hostname\":\"%s\"," 
+             "\"ip\":\"%s\",\"mac\":\"%s\",\"persona\":\"%s\",\"priority\":\"%s\"," 
+             "\"policy_action\":\"%s\",\"dscp\":\"%s\",\"confidence\":%u," 
+             "\"rx_bps\":%" PRIu64 ",\"tx_bps\":%" PRIu64 ",\"last_seen\":\"%s\"," 
              "\"router\":\"%s\",\"sni\":\"%s\",\"alpn\":\"%s\",\"ja3\":\"%s\"}",
              ts_now, host_esc, ip_esc, mac_esc, persona_esc, pri_esc,
              policy_esc, dscp_esc, h->confidence,
              h->rx_bps, h->tx_bps, seen_esc, router_esc,
              sni_esc, alpn_esc, ja3_esc);
     syslog(LOG_INFO, "%s", payload);
+
+    char fb_payload[512];
+    snprintf(fb_payload, sizeof(fb_payload),
+             "{\"timestamp\":\"%s\",\"src_ip\":\"%s\",\"persona\":\"%s\","
+             "\"policy\":\"%s\",\"priority\":\"%s\",\"dscp\":\"%s\","
+             "\"confidence\":%u,\"rx_bps\":%" PRIu64 ",\"tx_bps\":%" PRIu64 "}",
+             ts_now, ip_esc, persona_esc, policy_esc, pri_esc, dscp_esc,
+             h->confidence, h->rx_bps, h->tx_bps);
+    telemetry_send(fb_payload);
 }
 
 static const struct blobmsg_policy live_policy[] = {
@@ -571,6 +707,8 @@ int qosd_live_handler(struct ubus_context *ctx, struct ubus_object *obj,
         blobmsg_add_string(&b, "dscp", h->dscp[0] ? h->dscp : "");
         blobmsg_add_u64(&b, "rx_bps", h->rx_bps);
         blobmsg_add_u64(&b, "tx_bps", h->tx_bps);
+        blobmsg_add_u64(&b, "rx_bytes", h->cur_rx_bytes);
+        blobmsg_add_u64(&b, "tx_bytes", h->cur_tx_bytes);
         blobmsg_add_u32(&b, "last_seen", (uint32_t)h->last_seen);
         blobmsg_add_u32(&b, "confidence", h->confidence);
         blobmsg_add_string(&b, "sni", h->sni[0] ? h->sni : "");

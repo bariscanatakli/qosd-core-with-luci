@@ -1,4 +1,5 @@
 #include "config.h"
+#include "util.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -63,6 +64,21 @@ static int validate_dscp(const char *dscp)
     return -1;
 }
 
+static void config_init_defaults(struct qosd_config *cfg)
+{
+    if (!cfg)
+        return;
+    memset(cfg, 0, sizeof(*cfg));
+
+    cfg->main.enabled = 1;
+    cfg->main.sample_interval_ms = 500;
+    cfg->main.default_min_confidence = 70;
+    cfg->main.alpha = 0.7;
+    cfg->main.syslog_remote = 0;
+    cfg->main.syslog_port = 5514;
+    safe_copy(cfg->main.iface, "br-lan", sizeof(cfg->main.iface));
+}
+
 static void persona_policy_reset(struct qosd_persona_policy *p)
 {
     if (!p)
@@ -91,8 +107,7 @@ static int load_persona(struct qosd_config *cfg, struct uci_section *section)
             return -1;
     }
 
-    strncpy(persona->name, name, sizeof(persona->name) - 1);
-    persona->name[sizeof(persona->name) - 1] = '\0';
+    safe_copy(persona->name, name, sizeof(persona->name));
 
     const char *priority = uci_lookup_option_string(section->package->ctx, section, "priority");
     const char *policy = uci_lookup_option_string(section->package->ctx, section, "policy_action");
@@ -111,20 +126,15 @@ static int load_persona(struct qosd_config *cfg, struct uci_section *section)
         trim_lower(tmp_dscp, sizeof(tmp_dscp), dscp);
 
     if (!*tmp_priority || validate_priority(tmp_priority) != 0)
-        strncpy(tmp_priority, "normal", sizeof(tmp_priority) - 1);
+        safe_copy(tmp_priority, "normal", sizeof(tmp_priority));
     if (!*tmp_policy || validate_policy(tmp_policy) != 0)
-        strncpy(tmp_policy, "observe", sizeof(tmp_policy) - 1);
+        safe_copy(tmp_policy, "observe", sizeof(tmp_policy));
     if (!*tmp_dscp || validate_dscp(tmp_dscp) != 0)
-        strncpy(tmp_dscp, "cs0", sizeof(tmp_dscp) - 1);
+        safe_copy(tmp_dscp, "cs0", sizeof(tmp_dscp));
 
-    strncpy(persona->priority, tmp_priority, sizeof(persona->priority) - 1);
-    persona->priority[sizeof(persona->priority) - 1] = '\0';
-
-    strncpy(persona->policy_action, tmp_policy, sizeof(persona->policy_action) - 1);
-    persona->policy_action[sizeof(persona->policy_action) - 1] = '\0';
-
-    strncpy(persona->dscp, tmp_dscp, sizeof(persona->dscp) - 1);
-    persona->dscp[sizeof(persona->dscp) - 1] = '\0';
+    safe_copy(persona->priority, tmp_priority, sizeof(persona->priority));
+    safe_copy(persona->policy_action, tmp_policy, sizeof(persona->policy_action));
+    safe_copy(persona->dscp, tmp_dscp, sizeof(persona->dscp));
     to_upper(persona->dscp);
 
     if (confidence && *confidence)
@@ -133,12 +143,56 @@ static int load_persona(struct qosd_config *cfg, struct uci_section *section)
     return 0;
 }
 
+static void load_main_settings(struct qosd_config *cfg, struct uci_context *uci, struct uci_section *section)
+{
+    if (!cfg || !uci || !section)
+        return;
+
+    const char *enabled = uci_lookup_option_string(uci, section, "enabled");
+    const char *iface = uci_lookup_option_string(uci, section, "iface");
+    const char *interval = uci_lookup_option_string(uci, section, "sample_interval_ms");
+    const char *min_conf = uci_lookup_option_string(uci, section, "min_confidence");
+    const char *alpha = uci_lookup_option_string(uci, section, "alpha");
+    const char *syslog_remote = uci_lookup_option_string(uci, section, "syslog_remote");
+    const char *syslog_host = uci_lookup_option_string(uci, section, "syslog_host");
+    const char *syslog_port = uci_lookup_option_string(uci, section, "syslog_port");
+
+    if (enabled && *enabled)
+        cfg->main.enabled = strtoul(enabled, NULL, 10) ? 1 : 0;
+    if (iface && *iface)
+        safe_copy(cfg->main.iface, iface, sizeof(cfg->main.iface));
+    if (interval && *interval) {
+        uint32_t v = (uint32_t)strtoul(interval, NULL, 10);
+        if (v > 0)
+            cfg->main.sample_interval_ms = v;
+    }
+    if (min_conf && *min_conf) {
+        uint32_t v = (uint32_t)strtoul(min_conf, NULL, 10);
+        if (v <= 100)
+            cfg->main.default_min_confidence = (uint8_t)v;
+    }
+    if (alpha && *alpha) {
+        double v = strtod(alpha, NULL);
+        if (v > 0.0 && v < 1.0)
+            cfg->main.alpha = v;
+    }
+    if (syslog_remote && *syslog_remote)
+        cfg->main.syslog_remote = strtoul(syslog_remote, NULL, 10) ? 1 : 0;
+    if (syslog_host && *syslog_host)
+        safe_copy(cfg->main.syslog_host, syslog_host, sizeof(cfg->main.syslog_host));
+    if (syslog_port && *syslog_port) {
+        uint32_t v = (uint32_t)strtoul(syslog_port, NULL, 10);
+        if (v > 0 && v <= 65535)
+            cfg->main.syslog_port = (uint16_t)v;
+    }
+}
+
 int qosd_config_load(struct qosd_config *cfg, const char *config_name)
 {
     if (!cfg)
         return -1;
 
-    memset(cfg, 0, sizeof(*cfg));
+    config_init_defaults(cfg);
 
     struct uci_context *uci = uci_alloc_context();
     if (!uci)
@@ -156,7 +210,9 @@ int qosd_config_load(struct qosd_config *cfg, const char *config_name)
         struct uci_section *s = uci_to_section(e);
         if (!s)
             continue;
-        if (strcmp(s->type, "persona") == 0) {
+        if (strcmp(s->type, "qosd") == 0 || strcmp(s->type, "main") == 0) {
+            load_main_settings(cfg, uci, s);
+        } else if (strcmp(s->type, "persona") == 0) {
             if (load_persona(cfg, s) != 0) {
                 /* skip invalid persona but continue to align with Feamster 2017 resilience guidance */
                 continue;
