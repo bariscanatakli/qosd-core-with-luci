@@ -2,7 +2,7 @@
 
 ### 1. Topology & Infrastructure
 - **Windows Host** runs SSH tunnels for LuCI access (`8080 → 192.168.10.1:80`, `8443 → :443`).
-- **VirtualBox Ubuntu Server (10.10.1.104)**  
+- **VirtualBox Ubuntu Server (10.10.1.114)**  
   - WAN NAT bridge: `tap-wan 10.200.0.1/24` → `enp0s3` (MASQUERADE).  
   - LAN bridge: `br-lan-host 192.168.10.254/24` connecting `tap-lan`, optional `tap-client`, and `veth-client`.
   - Namespace `lanclient` emulates an OpenWrt LAN device.
@@ -80,7 +80,7 @@ Supporting diagrams: `docs/network-topology.md`.
 
 5. SSH tunnel from Windows:
    ```powershell
-   ssh -N -L 8080:192.168.10.1:80 -L 8443:192.168.10.1:443 bariscanatakli@10.10.1.104
+   ssh -N -L 8080:192.168.10.1:80 -L 8443:192.168.10.1:443 bariscanatakli@10.10.1.114
    ```
    Browser: `http://127.0.0.1:8080/cgi-bin/luci/`.
 

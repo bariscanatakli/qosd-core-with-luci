@@ -2,17 +2,18 @@
   "qosd": {
     "read": {
       "ubus": {
-        "qosd": ["classify"]
+        "qosd": ["classify", "live"]
       }
     },
     "write": {
+      "ubus": {
+        "qosd": ["apply"]
+      },
       "uci": {
         "qosd": ["read", "write"]
       },
-      "ubus": {
-        "service": ["restart"],
-        "system": ["reload_config"]
-      }
+      "system": ["reload_config"],
+      "service": ["restart"]
     }
   }
 }

@@ -7,7 +7,7 @@ flowchart LR
     end
 
     subgraph UbuntuVM["VirtualBox Guest: Ubuntu Server"]
-        ENP0S3[enp0s3<br/>10.10.1.104/24]
+        ENP0S3[enp0s3<br/>10.10.1.114/24]
         TAPWAN[tap-wan<br/>10.200.0.1/24]
         TAPLAN[tap-lan]
         TAPCLIENT[tap-client]

@@ -1,0 +1,12 @@
+make package/luci-app-qosd/compile V=sc
+
+make package/qosd/compile V=sc
+
+cat bin/packages/aarch64_generic/base/qosd_0.5-r1_aarch64_generic.ipk | ssh -p 22 root@192.168.10.1 "cat > /tmp/qosd_core-19-10-2025-1.ipk"
+
+cat bin/packages/aarch64_generic/luci/luci-app-qosd_25.289.53979~5d8c97f_all.ipk | ssh -p 22 root@192.168.10.1 "cat > /tmp/luci-19-10-2025-1.ipk"
+
+opkg install --force-reinstall --force-overwrite /tmp/qosd_core-19-10-2025-1.ipk
+
+
+qemu-system-aarch64      -M virt -cpu cortex-a72 -m 512M -nographic      -kernel openwrt-24.10.2-armsr-armv8-generic-kernel.bin      -drive if=virtio,file=openwrt-24.10.2-armsr-armv8-generic-ext4-rootfs.img,format=raw      -append "root=/dev/vda rootfstype=ext4 console=ttyAMA0"      -netdev tap,id=wan,ifname=tap-wan,script=no,downscript=no      -device virtio-net-pci,netdev=wan,mac=52:54:00:00:00:01      -netdev tap,id=lan,ifname=tap-lan,script=no,downscript=no      -device virtio-net-pci,netdev=lan,mac=52:54:00:00:00:02

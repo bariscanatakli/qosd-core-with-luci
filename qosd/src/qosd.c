@@ -9,11 +9,17 @@
 #include <string.h>
 
 #include "classifier.h"
+#include "config.h"
+#include "override_store.h"
+#include "telemetry.h"
+#include "util.h"
 
 static struct ubus_context *ctx;
 static struct blob_buf bb;
+static struct qosd_config g_config;
 
 void qosd_live_method_init(struct ubus_method *method);
+void qosd_live_set_config(const struct qosd_config *cfg);
 
 enum {
     CL_SRC,
@@ -25,6 +31,9 @@ enum {
     CL_SERVICE,
     CL_DNS,
     CL_APP,
+    CL_SNI,
+    CL_ALPN,
+    CL_JA3,
     CL_BYTES,
     CL_LATENCY,
     __CL_MAX
@@ -40,6 +49,9 @@ static const struct blobmsg_policy classify_policy[__CL_MAX] = {
     [CL_SERVICE]  = { .name = "service_hint", .type = BLOBMSG_TYPE_STRING },
     [CL_DNS]      = { .name = "dns_name", .type = BLOBMSG_TYPE_STRING },
     [CL_APP]      = { .name = "app_hint", .type = BLOBMSG_TYPE_STRING },
+    [CL_SNI]      = { .name = "sni", .type = BLOBMSG_TYPE_STRING },
+    [CL_ALPN]     = { .name = "alpn", .type = BLOBMSG_TYPE_STRING },
+    [CL_JA3]      = { .name = "ja3", .type = BLOBMSG_TYPE_STRING },
     [CL_BYTES]    = { .name = "bytes_total", .type = BLOBMSG_TYPE_INT64 },
     [CL_LATENCY]  = { .name = "latency_ms", .type = BLOBMSG_TYPE_INT32 },
 };
@@ -82,12 +94,118 @@ static const char *router_id(void)
     static char cached[64] = {0};
     static int initialized = 0;
     if (!initialized) {
-        if (gethostname(cached, sizeof(cached)) != 0 || cached[0] == '\0')
-            strncpy(cached, "openwrt", sizeof(cached) - 1);
+        if (gethostname(cached, sizeof(cached)) != 0)
+            cached[0] = '\0';
         cached[sizeof(cached) - 1] = '\0';
+        if (cached[0] == '\0')
+            safe_copy(cached, "openwrt", sizeof(cached));
         initialized = 1;
     }
     return cached;
+}
+
+static void load_qosd_config(void)
+{
+    int loaded = qosd_config_load(&g_config, "qosd");
+    classifier_set_config(&g_config);
+    qosd_live_set_config(&g_config);
+    override_store_set_default_alpha(g_config.main.alpha);
+    telemetry_configure(&g_config.main);
+    int sig_rc = dpi_signatures_init(NULL);
+
+    char ts[32];
+    iso8601_now(ts, sizeof(ts));
+
+    char payload[256];
+    if (loaded < 0) {
+        snprintf(payload, sizeof(payload),
+                 "{\"event\":\"qosd_config\",\"timestamp\":\"%s\",\"status\":\"error\"," 
+                 "\"personas\":0}", ts);
+        syslog(LOG_ERR, "%s", payload);
+    } else {
+        snprintf(payload, sizeof(payload),
+                 "{\"event\":\"qosd_config\",\"timestamp\":\"%s\",\"status\":\"ok\"," 
+                 "\"personas\":%d,\"signatures_loaded\":%s}",
+                 ts, loaded, sig_rc == 0 ? "true" : "false");
+        syslog(LOG_INFO, "%s", payload);
+    }
+}
+
+enum {
+    APPLY_IP,
+    APPLY_PERSONA,
+    APPLY_PRIORITY,
+    APPLY_POLICY,
+    APPLY_DSCP,
+    APPLY_CONFIDENCE,
+    APPLY_ALPHA,
+    __APPLY_MAX
+};
+
+static const struct blobmsg_policy apply_policy[__APPLY_MAX] = {
+    [APPLY_IP] = { .name = "ip", .type = BLOBMSG_TYPE_STRING },
+    [APPLY_PERSONA] = { .name = "persona", .type = BLOBMSG_TYPE_STRING },
+    [APPLY_PRIORITY] = { .name = "priority", .type = BLOBMSG_TYPE_STRING },
+    [APPLY_POLICY] = { .name = "policy_action", .type = BLOBMSG_TYPE_STRING },
+    [APPLY_DSCP] = { .name = "dscp", .type = BLOBMSG_TYPE_STRING },
+    [APPLY_CONFIDENCE] = { .name = "confidence", .type = BLOBMSG_TYPE_INT32 },
+    [APPLY_ALPHA] = { .name = "alpha", .type = BLOBMSG_TYPE_STRING },
+};
+
+static int
+qosd_apply(struct ubus_context *ctx, struct ubus_object *obj,
+           struct ubus_request_data *ureq, const char *method,
+           struct blob_attr *msg)
+{
+    struct blob_attr *tb[__APPLY_MAX];
+    blobmsg_parse(apply_policy, __APPLY_MAX, tb, blob_data(msg), blob_len(msg));
+
+    const char *ip = tb[APPLY_IP] ? blobmsg_get_string(tb[APPLY_IP]) : NULL;
+    if (!ip || !*ip)
+        return UBUS_STATUS_INVALID_ARGUMENT;
+
+    struct persona_result override = {0};
+    if (tb[APPLY_PERSONA])
+        safe_copy(override.persona, blobmsg_get_string(tb[APPLY_PERSONA]), sizeof(override.persona));
+    if (tb[APPLY_PRIORITY])
+        safe_copy(override.priority, blobmsg_get_string(tb[APPLY_PRIORITY]), sizeof(override.priority));
+    if (tb[APPLY_POLICY])
+        safe_copy(override.policy_action, blobmsg_get_string(tb[APPLY_POLICY]), sizeof(override.policy_action));
+    if (tb[APPLY_DSCP])
+        safe_copy(override.dscp, blobmsg_get_string(tb[APPLY_DSCP]), sizeof(override.dscp));
+
+    if (!override.persona[0])
+        safe_copy(override.persona, "other", sizeof(override.persona));
+
+    double confidence = -1.0;
+    if (tb[APPLY_CONFIDENCE])
+        confidence = (double)blobmsg_get_u32(tb[APPLY_CONFIDENCE]);
+
+    double alpha = -1.0;
+    if (tb[APPLY_ALPHA]) {
+        const char *alpha_str = blobmsg_get_string(tb[APPLY_ALPHA]);
+        if (alpha_str && *alpha_str)
+            alpha = strtod(alpha_str, NULL);
+    }
+
+    if (override_store_apply(ip, &override, confidence, alpha) != 0)
+        return UBUS_STATUS_UNKNOWN_ERROR;
+
+    blob_buf_init(&bb, 0);
+    blobmsg_add_u8(&bb, "ok", 1);
+    blobmsg_add_string(&bb, "ip", ip);
+    blobmsg_add_string(&bb, "persona", override.persona);
+    if (confidence >= 0.0)
+        blobmsg_add_u32(&bb, "confidence", (uint32_t)confidence);
+    ubus_send_reply(ctx, ureq, bb.head);
+
+    char ts[32];
+    iso8601_now(ts, sizeof(ts));
+    syslog(LOG_INFO,
+           "{\"event\":\"qosd_apply\",\"timestamp\":\"%s\",\"ip\":\"%s\",\"persona\":\"%s\",\"confidence\":%.2f}",
+           ts, ip, override.persona, confidence);
+
+    return 0;
 }
 
 static int
@@ -105,8 +223,11 @@ qosd_classify(struct ubus_context *ctx, struct ubus_object *obj,
     uint16_t dst_port = tb[CL_DST_PORT] ? (uint16_t)blobmsg_get_u32(tb[CL_DST_PORT]) : 0;
     const char *hostname = tb[CL_HOSTNAME] ? blobmsg_get_string(tb[CL_HOSTNAME]) : "";
     const char *service_hint = tb[CL_SERVICE] ? blobmsg_get_string(tb[CL_SERVICE]) : "";
-    const char *dns_name = tb[CL_DNS] ? blobmsg_get_string(tb[CL_DNS]) : "";
+   const char *dns_name = tb[CL_DNS] ? blobmsg_get_string(tb[CL_DNS]) : "";
     const char *app_hint = tb[CL_APP] ? blobmsg_get_string(tb[CL_APP]) : "";
+    const char *sni = tb[CL_SNI] ? blobmsg_get_string(tb[CL_SNI]) : "";
+    const char *alpn = tb[CL_ALPN] ? blobmsg_get_string(tb[CL_ALPN]) : "";
+    const char *ja3 = tb[CL_JA3] ? blobmsg_get_string(tb[CL_JA3]) : "";
     uint64_t bytes_total = tb[CL_BYTES] ? blobmsg_get_u64(tb[CL_BYTES]) : 0;
     uint32_t latency_ms = tb[CL_LATENCY] ? blobmsg_get_u32(tb[CL_LATENCY]) : 0;
 
@@ -118,10 +239,15 @@ qosd_classify(struct ubus_context *ctx, struct ubus_object *obj,
         .proto = proto,
         .src_port = src_port,
         .dst_port = dst_port,
+        .src_ip = src,
+        .dst_ip = dst,
         .hostname = hostname,
         .service_hint = service_hint,
         .dns_name = dns_name,
         .app_hint = app_hint,
+        .sni = sni,
+        .alpn = alpn,
+        .ja3 = ja3,
         .bytes_total = bytes_total,
         .latency_ms = latency_ms,
     };
@@ -129,14 +255,10 @@ qosd_classify(struct ubus_context *ctx, struct ubus_object *obj,
     struct persona_result pres = {0};
     classify_persona(&preq, &pres);
 
-    strncpy(persona_buf, pres.persona, sizeof(persona_buf) - 1);
-    persona_buf[sizeof(persona_buf) - 1] = '\0';
-    strncpy(priority_buf, pres.priority, sizeof(priority_buf) - 1);
-    priority_buf[sizeof(priority_buf) - 1] = '\0';
-    strncpy(policy_buf, pres.policy_action, sizeof(policy_buf) - 1);
-    policy_buf[sizeof(policy_buf) - 1] = '\0';
-    strncpy(dscp_buf, pres.dscp, sizeof(dscp_buf) - 1);
-    dscp_buf[sizeof(dscp_buf) - 1] = '\0';
+    safe_copy(persona_buf, pres.persona, sizeof(persona_buf));
+    safe_copy(priority_buf, pres.priority, sizeof(priority_buf));
+    safe_copy(policy_buf, pres.policy_action, sizeof(policy_buf));
+    safe_copy(dscp_buf, pres.dscp, sizeof(dscp_buf));
 
     fprintf(stdout, "[qosd] classify: %s -> %s (%s)\n", src, dst, proto);
 
@@ -165,6 +287,9 @@ qosd_classify(struct ubus_context *ctx, struct ubus_object *obj,
     char policy_esc[64];
     char dscp_esc[32];
     char app_esc[128];
+    char sni_esc[160];
+    char alpn_esc[64];
+    char ja3_esc[96];
 
     json_escape(src, src_esc, sizeof(src_esc));
     json_escape(dst, dst_esc, sizeof(dst_esc));
@@ -178,6 +303,9 @@ qosd_classify(struct ubus_context *ctx, struct ubus_object *obj,
     json_escape(policy_buf, policy_esc, sizeof(policy_esc));
     json_escape(dscp_buf, dscp_esc, sizeof(dscp_esc));
     json_escape(app_hint, app_esc, sizeof(app_esc));
+    json_escape(sni, sni_esc, sizeof(sni_esc));
+    json_escape(alpn, alpn_esc, sizeof(alpn_esc));
+    json_escape(ja3, ja3_esc, sizeof(ja3_esc));
 
     char payload[768];
     snprintf(payload, sizeof(payload),
@@ -186,24 +314,51 @@ qosd_classify(struct ubus_context *ctx, struct ubus_object *obj,
              "\"router\":\"%s\",\"src_port\":%u,\"dst_port\":%u,\"hostname\":\"%s\","
              "\"service_hint\":\"%s\",\"dns_name\":\"%s\",\"policy_action\":\"%s\","
              "\"dscp\":\"%s\",\"confidence\":%u,\"bytes_total\":%llu,\"latency_ms\":%u,"
-             "\"app_hint\":\"%s\"}",
+             "\"app_hint\":\"%s\",\"sni\":\"%s\",\"alpn\":\"%s\",\"ja3\":\"%s\"}",
              ts, src_esc, dst_esc, proto_esc, category_esc, priority_esc,
              router_esc, src_port, dst_port, hostname_esc, service_esc, dns_esc,
              policy_esc, dscp_esc, pres.confidence,
-             (unsigned long long)bytes_total, latency_ms, app_esc);
+             (unsigned long long)bytes_total, latency_ms, app_esc, sni_esc, alpn_esc, ja3_esc);
     syslog(LOG_INFO, "%s", payload);
+
+    const struct qosd_persona_policy *policy_cfg = qosd_config_find_persona(&g_config, persona_buf);
+    unsigned int min_conf = policy_cfg ? policy_cfg->min_confidence : pres.confidence;
+    const char *policy_source = policy_cfg ? "heuristic+uci" : "heuristic";
+
+    char trace_payload[512];
+    snprintf(trace_payload, sizeof(trace_payload),
+             "{\"event\":\"qosd_policy_trace\",\"timestamp\":\"%s\",\"persona\":\"%s\"," 
+             "\"priority\":\"%s\",\"policy_action\":\"%s\",\"dscp\":\"%s\","
+             "\"min_confidence\":%u,\"observed_confidence\":%u,\"bytes_total\":%llu,"
+             "\"latency_ms\":%u,\"source\":\"%s\",\"router\":\"%s\",\"src\":\"%s\","
+             "\"dst\":\"%s\",\"sni\":\"%s\",\"alpn\":\"%s\",\"ja3\":\"%s\"}",
+             ts, category_esc, priority_esc, policy_esc, dscp_esc,
+             min_conf, pres.confidence, (unsigned long long)bytes_total,
+             latency_ms, policy_source, router_esc, src_esc, dst_esc,
+             sni_esc, alpn_esc, ja3_esc);
+    syslog(LOG_INFO, "%s", trace_payload);
+
+    char fb_payload[512];
+    snprintf(fb_payload, sizeof(fb_payload),
+             "{\"timestamp\":\"%s\",\"src_ip\":\"%s\",\"dst_ip\":\"%s\","
+             "\"persona\":\"%s\",\"policy\":\"%s\",\"priority\":\"%s\","
+             "\"dscp\":\"%s\",\"confidence\":%u,\"bytes\":%llu,\"latency_ms\":%u}",
+             ts, src_esc, dst_esc, category_esc, policy_esc, priority_esc,
+             dscp_esc, pres.confidence, (unsigned long long)bytes_total, latency_ms);
+    telemetry_send(fb_payload);
 
     ubus_send_reply(ctx, ureq, bb.head);
     return 0;
 }
 
-static struct ubus_method qosd_methods[2];
+static struct ubus_method qosd_methods[3];
 
 static void
 qosd_methods_init(void)
 {
     qosd_methods[0] = (struct ubus_method)UBUS_METHOD("classify", qosd_classify, classify_policy);
-    qosd_live_method_init(&qosd_methods[1]);
+    qosd_methods[1] = (struct ubus_method)UBUS_METHOD("apply", qosd_apply, apply_policy);
+    qosd_live_method_init(&qosd_methods[2]);
 }
 
 static struct ubus_object_type qosd_obj_type =
@@ -228,6 +383,9 @@ int main(int argc, char **argv)
     ubus_add_uloop(ctx);
 
     openlog("qosd", LOG_PID | LOG_NDELAY, LOG_DAEMON);
+
+    override_store_reset();
+    load_qosd_config();
 
     qosd_methods_init();
 

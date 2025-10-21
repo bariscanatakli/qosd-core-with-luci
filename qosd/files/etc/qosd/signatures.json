@@ -1,0 +1,23 @@
+{
+  "zoom.us": {
+    "persona": "voip",
+    "priority": "high",
+    "policy": "boost",
+    "dscp": "EF",
+    "confidence": 92
+  },
+  "netflix.com": {
+    "persona": "streaming",
+    "priority": "medium",
+    "policy": "boost",
+    "dscp": "AF41",
+    "confidence": 82
+  },
+  "psn": {
+    "persona": "gaming",
+    "priority": "high",
+    "policy": "boost",
+    "dscp": "CS6",
+    "confidence": 86
+  }
+}

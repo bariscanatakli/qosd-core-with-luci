@@ -1,175 +1,203 @@
-# Network Telemetry Capstone Stack
+# QoSD Telemetry Stack
 
-## Integration of OpenWrt Telemetry with Fluent Bit and OpenSearch
+End-to-end, open tooling for persona-aware QoS on OpenWrt routers with historical analytics in OpenSearch.
 
-This repository packages an end-to-end observability pipeline for the capstone project on **Network Observability and Telemetry Automation**. The stack bridges OpenWrt edge routers with an Ubuntu logging gateway that runs Fluent Bit, OpenSearch, and OpenSearch Dashboards inside Docker Compose. Runtime profiles target ≤ 512 MB per container for the lightweight services (Fluent Bit, Dashboards, generators); OpenSearch is capped at 768 MB with a tuned JVM heap (320 MB) to keep the node responsive under constrained lab conditions.
+## Why It Exists
 
-## Network topology
+- **Routers need context** – knowing whether a flow is gaming, streaming, or bulk enables better QoS policies.
+- **Operators need observability** – raw syslog is not enough; we want structured telemetry, search, and dashboards.
+- **The loop must close** – analytics (DPI, heuristics) should push persona overrides back to the edge automatically.
 
-```mermaid
-flowchart LR
-    subgraph WindowsHost["Windows Host"]
-        PS["PowerShell SSH Tunnel<br/>8080→OpenWrt:80<br/>8443→OpenWrt:443"]
-    end
-
-    subgraph UbuntuVM["VirtualBox Guest: Ubuntu Server"]
-        ENP0S3["enp0s3<br/>10.10.1.104/24"]
-        TAPWAN["tap-wan<br/>10.200.0.1/24"]
-        TAPLAN["tap-lan"]
-        TAPCLIENT["tap-client"]
-        VETHCLIENT["veth-client<br/>(namespace)"]
-        BRLAN["br-lan-host<br/>192.168.10.254/24"]
-
-        ENP0S3 <-->|NAT / Internet| ISP["Home Router / Internet"]
-        TAPWAN -.->|NAT via enp0s3| ISP
-        TAPLAN --> BRLAN
-        TAPCLIENT -.->|optional| BRLAN
-        VETHCLIENT --> BRLAN
-    end
-
-    subgraph OpenWrtVM["QEMU VM: OpenWrt"]
-        WAN["eth0 (virtio)<br/>10.200.0.2/24<br/>proto static"]
-        LAN["br-lan (eth1)<br/>192.168.10.1/24<br/>DHCP server"]
-        QoSD["qosd daemon<br/>syslog → Fluent Bit"]
-    end
-
-    subgraph NetNamespace["lanclient netns (Ubuntu)"]
-        VETHNS["veth-ns<br/>DHCP 192.168.10.x"]
-        TestApps["curl / iperf / wget"]
-    end
-
-    subgraph DockerStack["Ubuntu Docker Stack"]
-        FluentBit["Fluent Bit"]
-        Collector["Collector API"]
-        OpenSearch["OpenSearch<br/>Dashboards"]
-        LogGen["Log Generator"]
-    end
-
-    %% Connections
-    TAPWAN <-->|virtio-net| WAN
-    TAPLAN <-->|virtio-net| LAN
-    BRLAN <-->|bridge| VETHCLIENT
-    VETHCLIENT <-->|veth pair| VETHNS
-    VETHNS -->|DHCP traffic| LAN
-
-    QoSD -->|syslog / forward| FluentBit
-    FluentBit -->|HTTP ingest| Collector
-    FluentBit -->|OpenSearch output| OpenSearch
-    Collector -->|policy polling| QoSD
-    LogGen -->|Forward input| FluentBit
-```
-
-### Containers and Data Flow
-
-| Component | Purpose | Key Ports | Notes |
-|-----------|---------|-----------|-------|
-| `opensearch-node` | Stores and indexes telemetry (`my-app-logs-*`) | `9200`, `9600` | Security plugin disabled for lab repeatability. |
-| `opensearch-dashboards` | Visual analytics workspace | `5601` | Pre-configured to trust the local OpenSearch node. |
-| `fluent-bit` | Ingestion and enrichment gateway | `24224`, `24224/udp`, `5514/udp`, `2020` | Accepts Fluent Forward streams and legacy syslog, then enriches and forwards to OpenSearch. |
-| `collector-api` | Receives Fluent Bit HTTP output, keeps persona telemetry, serves policy endpoints | `4000` | Stateless Node.js service with in-memory policy store; QoSD polls `/policy/<persona>`. |
-| `log-generator` | Synthetic workload (can be replaced by OpenWrt) | — | Emits JSON logs for functional tests. |
-
-Each service has a restart policy of `unless-stopped`, integrates with the named Docker network `telemetry_observability`, and enforces memory ceilings (768 MB for OpenSearch, 512 MB for Dashboards/Fluent Bit, 64 MB for the generator). Health checks confirm readiness before dependent services start.
+This project packages a Xiaomi AX3000T (OpenWrt Filogic) deployment with a companion Docker stack so anyone can reproduce the full pipeline or adapt it for their own routers.
 
 ---
 
-## Deployment Guide
+## Architecture at a Glance
 
-1. **Prerequisites**
-   - Ubuntu 24.04 LTS with Docker Engine ≥ 27 and Docker Compose plugin.
-   - `curl`, `jq`, and `nc` (netcat) for testing.
+```
+┌─────────────────────────────┐     syslog UDP 5514 + SSH/ubus
+│  Xiaomi AX3000T (10.10.1.1) │ ───────────────────────────────► ┌─────────────────────────────────────┐
+│  • qosd daemon              │                                   │  Telemetry Server 10.10.1.114      │
+│  • LuCI dashboards          │                                   │  Docker Compose stack:              │
+│  • BusyBox syslogd          │                                   │   • Fluent Bit (ingest & enrich)    │
+└─────────────────────────────┘                                   │   • Collector API (policies/SSH)    │
+                                                                  │   • OpenSearch + Dashboards         │
+                                                                  │   • Suricata DPI (optional)         │
+                                                                  │   • Synthetic log generator (opt)   │
+                                                                  └─────────────────────────────────────┘
+```
 
-2. **Start the stack**
+Telemetry flow:
+1. `qosd` classifies LAN flows and pushes JSON events (`qosd_classify`, `qosd_live`, `qosd_apply`) to syslog.
+2. Remote syslog forwarding (`log_ip 10.10.1.114`, `log_port 5514`) sends those records to Fluent Bit.
+3. Fluent Bit parses, enriches, and mirrors each event to OpenSearch (`my-app-logs-YYYY.MM.DD`) **and** to the Collector API.
+4. Collector keeps the last 200 events, exposes `/telemetry/*` and `/policy` REST endpoints, and—if enabled—SSHs back to the router to apply overrides via `ubus call qosd apply`.
+5. OpenSearch Dashboards provides Discover/Lens views for long-term analysis.
+6. Optional Suricata (host network) inspects traffic and feeds app hints into the feedback loop.
 
+Additional diagrams and presenter notes live in [`docs/presentation.md`](docs/presentation.md).
+
+---
+
+## Features
+
+- Persona-aware QoS daemon (`qosd`) written in C with ubus API (`classify`, `apply`, `live`).
+- LuCI application (`luci-qosd`) with live, realtime, and overview dashboards.
+- Fluent Bit ingestion pipeline tuned for syslog + Fluent Forward, with daily OpenSearch indices.
+- Collector API to store recent telemetry, expose persona policy endpoints, and automate overrides.
+- OpenSearch + Dashboards for historical search, Lens visualizations, and reporting.
+- Optional Suricata DPI integration to improve persona detection without burdening the router.
+
+---
+
+## Quick Start (Telemetry Server)
+
+> Tested on Ubuntu 24.04 LTS with Docker Engine ≥ 27.
+
+1. **Clone & configure**
    ```bash
-   docker-compose pull        # optional, but ensures tagged versions
-   docker-compose up -d
-   docker-compose ps
+   git clone https://github.com/bariscanatakli/qosd-core-with-luci.git
+   cd qosd-core-with-luci
    ```
 
-   The `fluent-bit` health check is accessible at http://localhost:2020/.
-
-3. **Stop the stack**
-
+2. **Bring up the stack**
    ```bash
-   docker-compose down --volumes
+   docker compose pull          # optional but recommended
+   docker compose up -d
+   docker compose ps
    ```
 
-   The named volume `opensearch-data` shadows OpenSearch indices; delete it only when you must reset the lab.
+3. **Health checks**
+   - Fluent Bit: `curl http://10.10.1.114:2020/`
+   - Collector API: `curl http://10.10.1.114:4000/health`
+   - OpenSearch: `curl http://10.10.1.114:9200/_cat/health`
+
+4. **Explore OpenSearch Dashboards**  
+   Browse to `http://10.10.1.114:5601`, create a data view `my-app-logs-*` using `@timestamp`, then filter Discover with `host.keyword:"sukran-router"` to see the real router logs.
+
+> 💡 Disable the lab noise generator once you no longer need synthetic records:
+> ```bash
+> docker compose stop log-generator
+> ```
 
 ---
 
-## Fluent Bit Inputs and Parsing
+## Router Integration (Xiaomi AX3000T / OpenWrt Filogic)
 
-- **Fluent Forward (`:24224` TCP/UDP)**: Primary channel for the Docker logging driver and for OpenWrt routers configured with `forward` output. Messages tagged `app.log.*` inherit telemetry metadata and are parsed as JSON (`docker_json` parser).
-- **Syslog (`:5514/udp`)**: Supports legacy forwarding via `/etc/syslog.conf` or BusyBox `syslogd`. The `syslog-rfc3164` parser extracts priority, host, and program fields.
-- **Enrichment filters**: The configuration adds `pipeline_stage`, `pipeline_input`, and optionally Docker metadata to each record. This maintains compatibility with QoS / traffic analytics modules that may correlate per-router insights.
-- **Dual output**: Records are streamed to OpenSearch and mirrored to the Collector API via Fluent Bit's HTTP output (`collector-api:4000/ingest`). The collector maintains persona stats and exposes policy documents for qosd.
-- **Index naming**: `Logstash_Format On` with `Logstash_Prefix my-app-logs` yields daily indices such as `my-app-logs-2025.10.14`, ensuring deterministic naming for dashboards and archival policies.
-
----
-
-## Collector API Service
-
-The lightweight collector (`collector-api`) closes the loop between Fluent Bit telemetry and policy distribution:
-
-- `POST /ingest` – Fluent Bit HTTP output endpoint. Events are tracked in-memory (most recent 200) and summarised per persona.
-- `GET /policy/<persona>` – Returns the effective policy document (priority, DSCP mark, action) for the requested persona.
-- `POST /policy` – Allows lab experiments to override persona policies dynamically (`{"persona":"streaming","policy_action":"throttle","priority":"low","dscp":"CS1"}`).
-- `GET /telemetry/persona` and `GET /telemetry/recent` – Provide quick inspection endpoints for dashboards or troubleshooting.
-- `GET /health` – Simple readiness check used by Docker Compose.
-
-QoSD nodes can poll the policy endpoint periodically (e.g., via cron or an ubus worker) to align local enforcement with collector insights.
-
----
-
-## OpenWrt Integration Examples
-
-### 1. Forward JSON payloads with Fluent Bit Forward protocol
-
-```sh
-# Install or enable the 'logger' utility on OpenWrt
-logger -s -p user.info -t qosd '{"level":"info","router":"home-gw","module":"qosd","throughput_bps":8523412,"timestamp":"'$(date -u +"%Y-%m-%dT%H:%M:%S.%3NZ")'"}'
-
-# Configure Fluent Bit Forward output (using ulogd2 / Fluent Bit agent if available)
-cat <<'EOF' >/etc/fluent-bit/fluent-bit.conf
-[OUTPUT]
-    Name        forward
-    Match       *
-    Host        <gateway-ip>
-    Port        24224
-    tls         Off
-EOF
-```
-
-### 2. Forward traditional syslog
-
-Edit `/etc/syslog.conf` (BusyBox) or `/etc/syslog-ng.conf` (if installed):
-
-```conf
-# BusyBox syslogd example
-*.* @<gateway-ip>:5514
-```
-
-Restart syslogd:
-
-```sh
-/etc/init.d/syslog restart
-```
-
-### 3. Deploy the QoSD daemon + LuCI app
-
-1. Add `qosd/` and `luci-qosd/` into your OpenWrt build tree (e.g. `package/qosd`, `package/luci-app-qosd`), then:
-
+1. **Install QoSD + LuCI packages**  
+   Build IPKs with the OpenWrt SDK (`mediatek/filogic` target) or reuse the binaries included in your deployment pipeline:
    ```sh
    ./scripts/feeds update -a
    ./scripts/feeds install qosd luci-app-qosd
-   make menuconfig  # select Network → qosd and LuCI → Applications → luci-app-qosd
+   make menuconfig   # select Network → qosd, LuCI → Applications → luci-app-qosd
    make package/qosd/compile V=sc
    make package/luci-app-qosd/compile V=sc
    ```
+   Transfer and install via `opkg install *.ipk`.
 
-2. Flash or install the resulting `.ipk` files on your router and enable the service:
+2. **Configure `/etc/config/qosd`**
+   ```sh
+   uci set qosd.main.enabled='1'
+   uci set qosd.main.syslog_remote='1'
+   uci set qosd.main.syslog_host='10.10.1.114'
+   uci set qosd.main.syslog_port='5514'
+   uci commit qosd
+   /etc/init.d/qosd enable
+   /etc/init.d/qosd restart
+   ```
+
+3. **Enable remote syslog for BusyBox**
+   ```sh
+   uci set system.@system[0].log_remote='1'
+   uci set system.@system[0].log_ip='10.10.1.114'
+   uci set system.@system[0].log_port='5514'
+   uci set system.@system[0].log_proto='udp'
+   uci commit system
+   /etc/init.d/log restart    # or reboot
+   ```
+
+4. **Verify telemetry flow**
+   ```sh
+   logger -t sukran-router "edge syslog test $(date -Is)"
+   ```
+   Check Discover or run:
+   ```bash
+   today=$(date +%Y.%m.%d)
+   curl -s "http://10.10.1.114:9200/my-app-logs-$today/_search" \
+        -H 'Content-Type: application/json' \
+        -d '{
+              "size": 5,
+              "sort": [{"@timestamp":{"order":"desc"}}],
+              "query": { "match_phrase": { "message": "edge syslog test" } }
+            }' | jq '.hits.hits[]._source'
+   ```
+
+---
+
+## Observability Workflow
+
+- **Live router view** – LuCI (`/admin/status/qosd/live`) polls ubus once per second. Each poll emits a `qosd_live` JSON record to syslog, so the OpenSearch index captures persona, DSCP, rx/tx bps, and confidence for *every* host in real time.
+- **Discover** – Use filters such as:
+  - `host.keyword:"sukran-router"`
+  - `event:"qosd_apply"`
+  - `ident.keyword:"qosd"`
+- **Lens** – Create charts (e.g., average `rx_bps` grouped by persona) and save them to dashboards for management reports.
+- **Collector API** – `curl http://10.10.1.114:4000/telemetry/recent | jq` shows the same events being mirrored over HTTP; `POST /policy` can adjust persona policies.
+
+---
+
+## Optional DPI Loop (Suricata)
+
+- Container runs in host network mode and inspects interfaces such as `enp0s3` or a mirror port.
+- `suricata/logs/eve.json` is mounted read-only into the Collector service (`SURICATA_EVE_PATH`).  
+- When `QOSD_PUSH_OVERRIDES=1`, the collector watches for interesting `app_proto`/`http.hostname` values (Steam, Zoom, etc.) and issues `ubus call qosd apply` via SSH using the key in `collector/keys/id_ed25519.pub`.
+- This allows persona labels on the router to be improved without modifying the embedded daemon.
+
+---
+
+## Security Considerations
+
+- Syslog transport is UDP + plaintext; for production deployments place the telemetry server on a trusted LAN or tunnel the traffic (WireGuard, IPsec, or run Fluent Bit with TLS inputs).
+- OpenSearch security plugin is disabled for lab simplicity—enable authentication/HTTPS before exposing the stack beyond a lab.
+- SSH key for ubus overrides is stored in `collector/keys`; rotate and scope it per environment.
+- Limit inbound ports (5514/udp, 24224/tcp, 9200/tcp, 5601/tcp, 4000/tcp) using host firewall rules.
+
+---
+
+## Repository Layout
+
+```
+fluent-bit/                 # Fluent Bit config and parsers
+collector/                  # Node.js Collector API (policy + telemetry mirror)
+luci-qosd/                  # LuCI application (controllers, JS views, templates)
+qosd/                       # QoS daemon sources, init scripts, UCI defaults
+suricata/                   # Optional Suricata config/log volumes
+docs/presentation.md        # Advisor briefing / architecture narrative
+docker-compose.yml          # Telemetry stack definition
+```
+
+---
+
+## Roadmap
+
+- [ ] Publish pre-built IPK packages for Filogic / Qualcomm targets.
+- [ ] Add TLS to syslog/Fluent Forward paths (stunnel or Fluent Bit’s native TLS).
+- [ ] Provide Grafana dashboards via OpenSearch Prometheus exporter.
+- [ ] Reduce `qosd_live` log volume by emitting on change thresholds.
+- [ ] Harden Collector API with persistent storage (Redis/PostgreSQL) for policy history.
+
+---
+
+## Contributing
+
+Issues and pull requests are welcome!  
+Please open a discussion before large rewrites. If you deploy on other OpenWrt hardware, share your findings so we can extend persona coverage.
+
+---
+
+## License
+
+This repository is released under the MIT License. See [`LICENSE`](LICENSES/MIT) for details.
 
    ```sh
    opkg install qosd luci-app-qosd
