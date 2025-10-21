@@ -49,7 +49,7 @@
 ### LuCI via SSH tunnel (Windows host)
 - Forward HTTP/HTTPS (run in PowerShell):
   ```powershell
-  ssh -N -L 8080:192.168.10.1:80 -L 8443:192.168.10.1:443 bariscanatakli@10.10.1.104
+  ssh -N -L 8080:192.168.10.1:80 -L 8443:192.168.10.1:443 bariscanatakli@10.10.1.114
   ```
 - Test tunnel locally:
   ```powershell
