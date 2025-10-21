@@ -11,8 +11,10 @@ include $(INCLUDE_DIR)/package.mk
 define Package/qosd
   SECTION:=net
   CATEGORY:=Network
+  SUBMENU:=QoS
   TITLE:=Simple QoS daemon with ubus
   DEPENDS:=+libubus +libubox +libjson-c +libuci
+  DEFAULT:=y if TARGET_mediatek_filogic
 endef
 
 define Package/qosd/description
@@ -28,7 +30,9 @@ TARGET_CFLAGS += -D_GNU_SOURCE
 TARGET_LDFLAGS +=
 
 define Build/Compile
-	$(TARGET_CC) $(TARGET_CFLAGS) \
+	$(TARGET_CC) \
+		$(TARGET_CPPFLAGS) \
+		$(TARGET_CFLAGS) \
 		-o $(PKG_BUILD_DIR)/qosd-bin \
 		$(PKG_BUILD_DIR)/src/config.c \
 		$(PKG_BUILD_DIR)/src/dpi_signatures.c \
@@ -38,6 +42,7 @@ define Build/Compile
 		$(PKG_BUILD_DIR)/src/telemetry.c \
 		$(PKG_BUILD_DIR)/src/policy_engine.c \
 		$(PKG_BUILD_DIR)/src/classifier.c \
+		$(TARGET_LDFLAGS) \
 		-lubus -lubox -ljson-c -luci
 endef
 
@@ -46,8 +51,7 @@ define Package/qosd/install
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/qosd-bin $(1)/usr/bin/qosd-bin
 
 	$(INSTALL_DIR) $(1)/usr/sbin
-	echo '#!/bin/sh' > $(1)/usr/sbin/qosd
-	echo 'exec /usr/bin/qosd-bin "$@"' >> $(1)/usr/sbin/qosd
+	printf '#!/bin/sh\nexec /usr/bin/qosd-bin "$$@"\n' > $(1)/usr/sbin/qosd
 	chmod 0755 $(1)/usr/sbin/qosd
 
 	$(INSTALL_DIR) $(1)/etc/init.d
