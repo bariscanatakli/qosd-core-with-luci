@@ -60,7 +60,11 @@ return view.extend({
 
 		uci.save()
 			.then(function () {
-				return uci.apply({ rollback: false, timeout: 5, config: ["qosd"] });
+				return uci.apply(5).catch(function (err) {
+					if (err === 5)
+						return 0;
+					throw err;
+				});
 			})
 			.then(function () {
 				return callServiceRestart("qosd");

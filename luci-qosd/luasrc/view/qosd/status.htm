@@ -50,7 +50,14 @@
 		return v + " bps";
 	};
 
-	function renderRows(hosts) {
+    function unwrapHosts(res) {
+        if (res && Array.isArray(res.hosts)) return res.hosts;
+        if (res && res.result && Array.isArray(res.result) && res.result[1] && Array.isArray(res.result[1].hosts)) return res.result[1].hosts;
+        if (Array.isArray(res) && res[0] && res[0].result && Array.isArray(res[0].result) && res[0].result[1] && Array.isArray(res[0].result[1].hosts)) return res[0].result[1].hosts;
+        return [];
+    }
+
+    function renderRows(hosts) {
 		const table = document.getElementById("qosd-persona-table");
 		table.querySelectorAll(".tr.data-row").forEach(row => row.remove());
 
@@ -105,13 +112,19 @@
         });
     }
 
-	function refresh() {
-		rpc({ limit: 128 }).then(function(res) {
-			renderRows(res && res.hosts ? res.hosts : []);
-		}).catch(function(err) {
-			console.error("qosd live fetch failed", err);
-		});
-	}
+    function refresh() {
+        rpc({ limit: 128 }).then(function(res) {
+            renderRows(unwrapHosts(res));
+        }).catch(function(err) {
+            // HTTP fallback to this very controller endpoint
+            var url = L.url('admin', 'status', 'qosd', 'api', 'live');
+            fetch(url, { cache: 'no-store' })
+                .then(function(r) { return r.ok ? r.json() : { hosts: [] }; })
+                .then(function(json) { renderRows(unwrapHosts(json)); })
+                .catch(function() { renderRows([]); });
+            console.error("qosd live fetch failed", err);
+        });
+    }
 
 	refresh();
 	window.setInterval(refresh, 3000);

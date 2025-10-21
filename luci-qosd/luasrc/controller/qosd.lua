@@ -18,6 +18,9 @@ function index()
 		template("qosd/status"), _("LAN Personas"), 10).leaf = true
 
 	entry({"admin", "status", "qosd", "live"},
+		view("qosd/live"), _("Live Dashboard"), 20).leaf = true
+
+	entry({"admin", "status", "qosd", "api", "live"},
 		call("action_live_snapshot")).leaf = true
 end
 
